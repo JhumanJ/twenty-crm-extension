@@ -1,6 +1,12 @@
 import { TwentyApiClient } from '../utils/twenty-api';
 import { getSettings, saveSettings, addToRecentCaptures, getRecentCaptures } from '../utils/storage';
-import type { ExtensionMessage, ExtensionResponse, LinkedInProfileData, LinkedInCompanyData } from '../types';
+import type {
+  DuplicateCheckResult,
+  ExtensionMessage,
+  ExtensionResponse,
+  LinkedInProfileData,
+  LinkedInCompanyData,
+} from '../types';
 
 // Cache for API client
 let apiClient: TwentyApiClient | null = null;
@@ -30,97 +36,16 @@ async function getApiClient(): Promise<TwentyApiClient> {
   return apiClient;
 }
 
-// Check if a person already exists (by LinkedIn URL or name)
-async function checkPersonDuplicate(
-  client: TwentyApiClient,
-  linkedinUrl: string,
-  firstName?: string,
-  lastName?: string
-): Promise<{ exists: boolean; record?: { id: string; type: string }; matchedBy?: string }> {
-  // First, try to find by LinkedIn URL
-  try {
-    const personByLinkedIn = await client.findPersonByLinkedInUrl(linkedinUrl);
-    if (personByLinkedIn) {
-      console.log('Found person by LinkedIn URL:', personByLinkedIn.id);
-      return { exists: true, record: { id: personByLinkedIn.id, type: 'person' }, matchedBy: 'linkedin' };
-    }
-  } catch (error) {
-    console.error('Error searching by LinkedIn URL:', error);
-  }
-
-  // If not found by LinkedIn URL and we have name, try by name
-  if (firstName && lastName) {
-    try {
-      const personByName = await client.findPersonByName(firstName, lastName);
-      if (personByName) {
-        console.log('Found person by name:', personByName.id, personByName.name);
-        return { exists: true, record: { id: personByName.id, type: 'person' }, matchedBy: 'name' };
-      }
-    } catch (error) {
-      console.error('Error searching by name:', error);
-    }
-  }
-
-  return { exists: false };
-}
-
-// Check if a company already exists (by LinkedIn URL or name)
-async function checkCompanyDuplicate(
-  client: TwentyApiClient,
-  linkedinUrl: string,
-  companyName?: string
-): Promise<{ exists: boolean; record?: { id: string; type: string }; matchedBy?: string }> {
-  // First, try to find by LinkedIn URL
-  try {
-    const companyByLinkedIn = await client.findCompanyByLinkedInUrl(linkedinUrl);
-    if (companyByLinkedIn) {
-      console.log('Found company by LinkedIn URL:', companyByLinkedIn.id);
-      return { exists: true, record: { id: companyByLinkedIn.id, type: 'company' }, matchedBy: 'linkedin' };
-    }
-  } catch (error) {
-    console.error('Error searching company by LinkedIn URL:', error);
-  }
-
-  // If not found by LinkedIn URL and we have name, try by name
-  if (companyName) {
-    try {
-      const companyByName = await client.findCompanyByName(companyName);
-      if (companyByName) {
-        console.log('Found company by name:', companyByName.id, companyByName.name);
-        return { exists: true, record: { id: companyByName.id, type: 'company' }, matchedBy: 'name' };
-      }
-    } catch (error) {
-      console.error('Error searching company by name:', error);
-    }
-  }
-
-  return { exists: false };
-}
-
-// Check if a record already exists (broader matching)
+// The Twenty record this LinkedIn page belongs to (by LinkedIn URL, then by
+// name, website or alias), and which of its empty fields the page can fill
 async function checkDuplicate(
   linkedinUrl: string,
   pageType: 'person' | 'company',
   scrapedData?: LinkedInProfileData | LinkedInCompanyData
-): Promise<{ exists: boolean; record?: { id: string; type: string }; matchedBy?: string }> {
+): Promise<DuplicateCheckResult> {
   const client = await getApiClient();
-  
-  if (pageType === 'person') {
-    const personData = scrapedData as LinkedInProfileData | undefined;
-    return checkPersonDuplicate(
-      client,
-      linkedinUrl,
-      personData?.firstName,
-      personData?.lastName
-    );
-  } else {
-    const companyData = scrapedData as LinkedInCompanyData | undefined;
-    return checkCompanyDuplicate(
-      client,
-      linkedinUrl,
-      companyData?.name
-    );
-  }
+  // The scraped URL is canonical (no /details/... or query string)
+  return client.checkDuplicate(pageType, scrapedData?.linkedinUrl || linkedinUrl, scrapedData);
 }
 
 // Create a new record
@@ -244,8 +169,8 @@ async function handleMessage(message: ExtensionMessage): Promise<ExtensionRespon
           data: LinkedInProfileData | LinkedInCompanyData;
         };
         const client = await getApiClient();
-        await client.updateRecordWithLinkedInData(id, type, data);
-        return { success: true, data: { id } };
+        const added = await client.updateRecordWithLinkedInData(id, type, data);
+        return { success: true, data: { id, added } };
       }
       
       default:

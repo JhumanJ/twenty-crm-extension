@@ -1,4 +1,5 @@
 import type { LinkedInProfileData, LinkedInCompanyData, LinkedInData } from '../types';
+import { splitPersonName } from './matching';
 
 // Detect page type from URL
 export function getLinkedInPageType(url: string): 'person' | 'company' | null {
@@ -48,12 +49,46 @@ function getParagraphTexts(root: Element): string[] {
     .filter((text) => text && text !== '·');
 }
 
-// Top card of the redesigned profile: name (h2), headline, current company
-// (first <strong>, as in "Acme + 2 more"), location (last paragraph before "Contact info")
+// Lines of the top card that are not the headline: pronouns, connection
+// degree, badges, follower counts
+const NOT_A_HEADLINE =
+  /^(?:·\s*)?(?:(?:she|he|they|ze|xe)\s*\/\s*\w+(?:\s*\/\s*\w+)?|(?:1st|2nd|3rd\+?)|[\d,.]+[KM]?\+?\s+(?:followers?|connections?)|\d+\+?\s+connections?|verified|premium|contact info)$/i;
+
+// Links to people, posts or searches (mutual connections, followers): never the company
+function isNetworkLink(el: Element): boolean {
+  const link = el.closest('a');
+  const href = link?.getAttribute('href') || '';
+  const text = (link || el).textContent || '';
+  return (
+    /\/search\/|\/in\/|facetNetwork|followers|\/overlay\//.test(href) ||
+    /mutual|connections?\b|followers?\b/i.test(text)
+  );
+}
+
+// Company name and page from a link to /company/...: logo alt text, label or first text line
+function companyFromLink(link: Element): { name: string; linkedinUrl?: string } | null {
+  const href = link.getAttribute('href') || '';
+  const match = href.match(/\/company\/([^/?#]+)/);
+  const linkedinUrl = match ? `https://www.linkedin.com/company/${match[1]}/` : undefined;
+
+  const logoAlt = link.querySelector('img')?.getAttribute('alt')?.replace(/\s*logo$/i, '').trim();
+  const label = link.getAttribute('aria-label')?.replace(/^(current company|company)\s*:?\s*/i, '').trim();
+  const firstLine = (link as HTMLElement).innerText
+    ?.split('\n')
+    .map((line) => line.split('·')[0].trim())
+    .find(Boolean);
+  const name = [logoAlt, label, firstLine].find((text) => text && text.length > 1 && text.length < 120);
+
+  return name ? { name, linkedinUrl } : null;
+}
+
+// Top card of the redesigned profile: name (h2), headline, current company,
+// location (last paragraph before "Contact info")
 function scrapePersonTopCard(): {
   name: string;
   headline: string;
   company: string;
+  companyLinkedInUrl?: string;
   location: string;
   imageUrl: string;
 } | null {
@@ -63,8 +98,13 @@ function scrapePersonTopCard(): {
 
   const followsName = (el: Element) =>
     !!(nameElement.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
-  const paragraphs = Array.from(card.querySelectorAll('p')).filter(followsName);
-  const headline = paragraphs.map((p) => p.textContent?.trim() || '').find(Boolean) || '';
+  const paragraphs = Array.from(card.querySelectorAll('p')).filter(
+    (p) => followsName(p) && !isNetworkLink(p) && !p.querySelector('a[href*="/company/"]')
+  );
+  const lines = paragraphs
+    .map((p) => p.textContent?.trim().replace(/\s+/g, ' ') || '')
+    .filter((text) => text && text !== '·' && !NOT_A_HEADLINE.test(text));
+  const headline = lines[0] || '';
 
   let location = '';
   const contactLink = card.querySelector('a[href*="/overlay/contact-info/"]');
@@ -76,12 +116,20 @@ function scrapePersonTopCard(): {
         !!(p.compareDocumentPosition(contactLink) & Node.DOCUMENT_POSITION_FOLLOWING)
     );
     location = beforeContact
-      .map((p) => p.textContent?.trim() || '')
-      .filter((text) => text && text !== '·' && text !== headline)
+      .map((p) => p.textContent?.trim().replace(/\s+/g, ' ') || '')
+      .filter((text) => text && text !== '·' && text !== headline && !NOT_A_HEADLINE.test(text))
       .pop() || '';
   }
 
-  const company = card.querySelector('strong')?.textContent?.trim() || '';
+  // Current company: a link to its company page in the top card. A bare
+  // <strong> is only trusted when it is not part of a mutual-connections line.
+  const companyLink = Array.from(card.querySelectorAll('a[href*="/company/"]')).find(
+    (link) => !isNetworkLink(link)
+  );
+  const linked = companyLink ? companyFromLink(companyLink) : null;
+  const strong = Array.from(card.querySelectorAll('strong')).find(
+    (el) => followsName(el) && !isNetworkLink(el) && !/mutual|connection/i.test(el.parentElement?.textContent || '')
+  );
 
   const image = Array.from(card.querySelectorAll('img')).find((img) =>
     img.src.includes('profile-displayphoto')
@@ -90,10 +138,23 @@ function scrapePersonTopCard(): {
   return {
     name: nameElement.textContent?.trim() || '',
     headline,
-    company,
+    company: linked?.name || strong?.textContent?.trim() || '',
+    companyLinkedInUrl: linked?.linkedinUrl,
     location,
     imageUrl: image?.src || '',
   };
+}
+
+// First company in the Experience section, which LinkedIn lists newest first
+function scrapeCompanyFromExperience(): { name: string; linkedinUrl?: string } | null {
+  const anchor = document.getElementById('experience');
+  const section =
+    anchor?.closest('section') ||
+    Array.from(document.querySelectorAll('main section')).find((el) =>
+      /^experience$/i.test(el.querySelector('h2')?.textContent?.trim() || '')
+    );
+  const link = section?.querySelector('a[href*="/company/"]');
+  return link ? companyFromLink(link) : null;
 }
 
 // Scrape person profile data from LinkedIn page
@@ -118,20 +179,34 @@ export function scrapePersonProfile(): LinkedInProfileData | null {
     }
 
     console.log('Scraped name:', fullName);
-    const nameParts = parseFullName(fullName);
+    // Without credentials, pronouns or emoji: "Derek Toups, AICP" -> Derek / Toups
+    const nameParts = splitPersonName(fullName);
 
     // Get headline/title - div with text-body-medium class that has job title
     // Use data-generated-suggestion-target attribute as it's more reliable
     const headlineElement =
       document.querySelector('div[data-generated-suggestion-target]') ||
       document.querySelector('div.text-body-medium.break-words');
-    const headline = headlineElement?.textContent?.trim() || topCard?.headline || '';
+    const oldHeadline = headlineElement?.textContent?.trim() || '';
+    const headline = (!NOT_A_HEADLINE.test(oldHeadline) && oldHeadline) || topCard?.headline || '';
     console.log('Scraped headline:', headline);
 
     // Get current company info
-    const companyData = scrapeCurrentCompanyFromProfile();
-    const currentCompany =
-      companyData?.name || topCard?.company || extractCompanyFromHeadline(headline);
+    // Prefer sources that link to the company page: they give the exact
+    // company and its LinkedIn URL, which is how Twenty matches it
+    const oldLayout = scrapeCurrentCompanyFromProfile();
+    const experience = scrapeCompanyFromExperience();
+    const linkedSources = [
+      topCard?.companyLinkedInUrl ? { name: topCard.company, linkedinUrl: topCard.companyLinkedInUrl } : null,
+      oldLayout?.linkedinUrl ? oldLayout : null,
+      experience?.linkedinUrl ? experience : null,
+    ];
+    const companyData =
+      linkedSources.find((source) => source?.name) ||
+      (oldLayout?.name ? oldLayout : null) ||
+      (topCard?.company ? { name: topCard.company } : null) ||
+      experience;
+    const currentCompany = companyData?.name || extractCompanyFromHeadline(headline);
     console.log('Scraped company data:', companyData);
     console.log('Current company:', currentCompany);
 
@@ -154,7 +229,7 @@ export function scrapePersonProfile(): LinkedInProfileData | null {
       lastName: nameParts.lastName,
       headline,
       currentCompany,
-      currentCompanyLinkedInUrl: companyData?.linkedinUrl,
+      currentCompanyLinkedInUrl: companyData && 'linkedinUrl' in companyData ? companyData.linkedinUrl : undefined,
       profileImageUrl: profileImageUrl || undefined,
       location: location || undefined,
     };
@@ -365,25 +440,6 @@ export function scrapeCurrentPage(): LinkedInData | null {
   }
   
   return null;
-}
-
-// Helper to parse full name into first and last name
-function parseFullName(fullName: string): { firstName: string; lastName: string } {
-  const parts = fullName.trim().split(/\s+/);
-  
-  if (parts.length === 0) {
-    return { firstName: '', lastName: '' };
-  }
-  
-  if (parts.length === 1) {
-    return { firstName: parts[0], lastName: '' };
-  }
-  
-  // Handle cases like "John van der Berg" - take first as firstName, rest as lastName
-  const firstName = parts[0];
-  const lastName = parts.slice(1).join(' ');
-  
-  return { firstName, lastName };
 }
 
 // Try to extract company name from headline like "Software Engineer at Google"

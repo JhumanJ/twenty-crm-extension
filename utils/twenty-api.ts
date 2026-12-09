@@ -4,70 +4,23 @@ import type {
   CompaniesQueryResult,
   LinkedInProfileData,
   LinkedInCompanyData,
+  DuplicateCheckResult,
+  TwentyLinks,
 } from '../types';
+import {
+  cleanPersonName,
+  companyNameKeys,
+  getHost,
+  getLinkedInKind,
+  getLinkedInSlug,
+  personNameKey,
+} from './matching';
 
 // GraphQL Queries - Using correct Links composite field structure
 // Links type has: primaryLinkUrl, primaryLinkLabel, secondaryLinks
-// Lookups select only what the extension reads, so a workspace that turned off
-// an optional standard field (jobTitle, city...) does not break them.
-const FIND_PERSON_BY_LINKEDIN = `
-  query FindPersonByLinkedIn($filter: PersonFilterInput) {
-    people(filter: $filter, first: 1) {
-      edges {
-        node {
-          id
-          name {
-            firstName
-            lastName
-          }
-        }
-      }
-    }
-  }
-`;
-
-const FIND_COMPANY_BY_LINKEDIN = `
-  query FindCompanyByLinkedIn($filter: CompanyFilterInput) {
-    companies(filter: $filter, first: 1) {
-      edges {
-        node {
-          id
-          name
-        }
-      }
-    }
-  }
-`;
-
-const FIND_COMPANY_BY_NAME = `
-  query FindCompanyByName($filter: CompanyFilterInput) {
-    companies(filter: $filter, first: 5) {
-      edges {
-        node {
-          id
-          name
-        }
-      }
-    }
-  }
-`;
-
-const FIND_PERSON_BY_NAME = `
-  query FindPersonByName($filter: PersonFilterInput) {
-    people(filter: $filter, first: 5) {
-      edges {
-        node {
-          id
-          name {
-            firstName
-            lastName
-          }
-        }
-      }
-    }
-  }
-`;
-
+// Person and company lookups are built from the workspace schema (see
+// personSelection / companySelection), so a workspace that turned off an
+// optional standard field (jobTitle, city...) does not break them.
 const SEARCH_PEOPLE = `
   query SearchPeople($filter: PersonFilterInput) {
     people(filter: $filter, first: 10) {
@@ -214,6 +167,42 @@ type FieldValue = {
 
 type RecordKind = 'person' | 'company';
 
+// Fields read back from Twenty; optional ones are absent when the workspace lacks them
+type PersonRecord = {
+  id: string;
+  name: { firstName: string; lastName: string };
+  jobTitle?: string | null;
+  companyId?: string | null;
+  linkedinLink?: TwentyLinks | null;
+  avatarUrl?: string | null;
+  avatarFile?: Array<{ fileId: string }> | null;
+};
+
+type CompanyRecord = {
+  id: string;
+  name: string;
+  aka?: string | null;
+  website?: string | null;
+  domainName?: TwentyLinks | null;
+  linkedinLink?: TwentyLinks | null;
+};
+
+// Companies are matched locally against a cached list, refreshed this often
+const COMPANY_CACHE_MS = 5 * 60 * 1000;
+const MAX_COMPANY_PAGES = 100; // 20,000 companies
+
+// Labels of fields an update can fill (shown to the user) and the field each writes
+const PERSON_FIELD_BY_LABEL: Record<string, string> = {
+  LinkedIn: 'linkedinLink',
+  Company: 'companyId',
+  'Job title': 'jobTitle',
+  Photo: 'avatarFile',
+};
+const COMPANY_FIELD_BY_LABEL: Record<string, string> = {
+  LinkedIn: 'linkedinLink',
+  Website: 'domainName',
+};
+
 const RECORD_TYPES: Record<RecordKind, {
   createInput: string;
   updateInput: string;
@@ -245,6 +234,7 @@ export class TwentyApiClient {
   private token: string | null = null;
   // Input fields per GraphQL input type, read once per client
   private inputFieldsCache = new Map<string, Promise<Set<string> | null>>();
+  private companiesCache: { loadedAt: number; companies: Promise<CompanyRecord[]> } | null = null;
 
   constructor(baseUrl: string) {
     this.baseUrl = baseUrl.replace(/\/$/, '');
@@ -499,157 +489,342 @@ export class TwentyApiClient {
     }
   }
 
-  async findPersonByLinkedInUrl(
-    linkedinUrl: string
-  ): Promise<PeopleQueryResult['people']['edges'][0]['node'] | null> {
-    const normalizedUrl = this.normalizeLinkedInUrl(linkedinUrl);
+  // ---------------------------------------------------------------------------
+  // Lookups. Only fields this workspace has are selected.
 
-    const result = await this.graphqlRequest<PeopleQueryResult>(
-      FIND_PERSON_BY_LINKEDIN,
-      {
-        filter: {
-          linkedinLink: {
-            primaryLinkUrl: {
-              ilike: `%${normalizedUrl}%`,
-            },
-          },
-        },
-      }
-    );
-
-    if (result.errors?.length) {
-      throw new Error(result.errors[0].message);
-    }
-
-    return result.data?.people.edges[0]?.node || null;
+  private async personSelection(): Promise<string> {
+    const fields = await this.getInputFields(RECORD_TYPES.person.updateInput);
+    const optional: Array<[string, string]> = [
+      ['jobTitle', 'jobTitle'],
+      ['companyId', 'companyId'],
+      ['linkedinLink', 'linkedinLink { primaryLinkUrl }'],
+      ['avatarUrl', 'avatarUrl'],
+      ['avatarFile', 'avatarFile { fileId }'],
+    ];
+    return [
+      'id',
+      'name { firstName lastName }',
+      ...optional.filter(([field]) => fields?.has(field)).map(([, selection]) => selection),
+    ].join(' ');
   }
 
-  async findCompanyByLinkedInUrl(
-    linkedinUrl: string
-  ): Promise<CompaniesQueryResult['companies']['edges'][0]['node'] | null> {
-    const normalizedUrl = this.normalizeLinkedInUrl(linkedinUrl);
-
-    const result = await this.graphqlRequest<CompaniesQueryResult>(
-      FIND_COMPANY_BY_LINKEDIN,
-      {
-        filter: {
-          linkedinLink: {
-            primaryLinkUrl: {
-              ilike: `%${normalizedUrl}%`,
-            },
-          },
-        },
-      }
-    );
-
-    if (result.errors?.length) {
-      throw new Error(result.errors[0].message);
-    }
-
-    return result.data?.companies.edges[0]?.node || null;
+  private async companySelection(): Promise<string> {
+    const fields = await this.getInputFields(RECORD_TYPES.company.updateInput);
+    const optional: Array<[string, string]> = [
+      ['aka', 'aka'],
+      ['website', 'website'],
+      ['domainName', 'domainName { primaryLinkUrl }'],
+      ['linkedinLink', 'linkedinLink { primaryLinkUrl }'],
+    ];
+    return [
+      'id',
+      'name',
+      ...optional.filter(([field]) => fields?.has(field)).map(([, selection]) => selection),
+    ].join(' ');
   }
 
-  // Exact name match only (case-insensitive), so "Meta" never matches "Metabase"
-  async findCompanyByName(
-    companyName: string
-  ): Promise<CompaniesQueryResult['companies']['edges'][0]['node'] | null> {
-    const result = await this.graphqlRequest<CompaniesQueryResult>(
-      FIND_COMPANY_BY_NAME,
-      {
-        filter: {
-          name: {
-            ilike: this.escapeLike(companyName.trim()),
-          },
-        },
-      }
+  private async queryPeople(filter: Record<string, unknown>, first = 20): Promise<PersonRecord[]> {
+    const query = `query FindPeople($filter: PersonFilterInput) {
+      people(filter: $filter, first: ${first}) { edges { node { ${await this.personSelection()} } } }
+    }`;
+    const result = await this.graphqlRequest<{ people: { edges: Array<{ node: PersonRecord }> } }>(
+      query,
+      { filter }
     );
-
-    if (result.errors?.length) {
-      throw new Error(result.errors[0].message);
-    }
-
-    const companies = result.data?.companies.edges || [];
-    const exactMatch = companies.find(
-      (c) => c.node.name.trim().toLowerCase() === companyName.trim().toLowerCase()
-    );
-
-    return exactMatch?.node || null;
+    if (result.errors?.length) throw new Error(result.errors[0].message);
+    return result.data?.people.edges.map((edge) => edge.node) || [];
   }
 
-  // Exact first and last name match only (case-insensitive)
+  // Filter matching a Links field that points at this LinkedIn slug. Twenty
+  // stores URLs as typed: with or without "www.", a trailing "/", encoded or not.
+  private linkedInFilter(url: string): Record<string, unknown> | null {
+    const slug = getLinkedInSlug(url);
+    const kind = getLinkedInKind(url);
+    if (!slug || !kind) return null;
+
+    const encoded = encodeURIComponent(slug).toLowerCase();
+    const slugs = [...new Set([slug, encoded])].map((value) => this.escapeLike(value));
+    return {
+      or: slugs.flatMap((value) => [
+        { linkedinLink: { primaryLinkUrl: { ilike: `%/${kind}/${value}` } } },
+        { linkedinLink: { primaryLinkUrl: { ilike: `%/${kind}/${value}/%` } } },
+        { linkedinLink: { primaryLinkUrl: { ilike: `%/${kind}/${value}?%` } } },
+      ]),
+    };
+  }
+
+  async findPersonByLinkedInUrl(linkedinUrl: string): Promise<PersonRecord | null> {
+    if (!(await this.hasInputField(RECORD_TYPES.person.updateInput, 'linkedinLink'))) return null;
+    const filter = this.linkedInFilter(linkedinUrl);
+    if (!filter) return null;
+
+    const slug = getLinkedInSlug(linkedinUrl);
+    const people = await this.queryPeople(filter, 5);
+    return people.find((p) => getLinkedInSlug(p.linkedinLink?.primaryLinkUrl) === slug) || null;
+  }
+
+  // Same person by name. Twenty records often carry credentials or middle
+  // names ("Austin Jude" / "Stanion, AICP"), so candidates are fetched by last
+  // name and compared on first word of first name + last word of last name.
+  // A record linked to a different LinkedIn profile is someone else.
   async findPersonByName(
     firstName: string,
-    lastName: string
-  ): Promise<PeopleQueryResult['people']['edges'][0]['node'] | null> {
-    const result = await this.graphqlRequest<PeopleQueryResult>(
-      FIND_PERSON_BY_NAME,
-      {
-        filter: {
-          and: [
-            {
-              name: {
-                firstName: {
-                  ilike: this.escapeLike(firstName.trim()),
-                },
-              },
-            },
-            {
-              name: {
-                lastName: {
-                  ilike: this.escapeLike(lastName.trim()),
-                },
-              },
-            },
-          ],
-        },
+    lastName: string,
+    linkedinUrl?: string
+  ): Promise<PersonRecord | null> {
+    const key = personNameKey(firstName, lastName);
+    if (!key) return null;
+
+    const lastWord = cleanPersonName(lastName).split(' ').filter(Boolean).pop() || lastName;
+    const people = await this.queryPeople(
+      { name: { lastName: { ilike: `%${this.escapeLike(lastWord)}%` } } },
+      50
+    );
+
+    const slug = getLinkedInSlug(linkedinUrl);
+    return (
+      people.find((p) => {
+        if (personNameKey(p.name.firstName, p.name.lastName) !== key) return false;
+        const theirSlug = getLinkedInSlug(p.linkedinLink?.primaryLinkUrl);
+        return !theirSlug || !slug || theirSlug === slug;
+      }) || null
+    );
+  }
+
+  // All companies, read once every few minutes and matched locally: names on
+  // LinkedIn rarely equal the CRM name exactly ("Spokane Transit" vs
+  // "Spokane Transit Authority (STA)"), and ilike cannot compare normalized names.
+  private loadCompanies(): Promise<CompanyRecord[]> {
+    const fresh = this.companiesCache && Date.now() - this.companiesCache.loadedAt < COMPANY_CACHE_MS;
+    if (fresh) return this.companiesCache!.companies;
+
+    const companies = (async () => {
+      const selection = await this.companySelection();
+      const query = `query AllCompanies($after: String) {
+        companies(first: 200, after: $after) {
+          edges { node { ${selection} } }
+          pageInfo { hasNextPage endCursor }
+        }
+      }`;
+      const all: CompanyRecord[] = [];
+      let after: string | null = null;
+      for (let page = 0; page < MAX_COMPANY_PAGES; page++) {
+        const result: GraphQLResponse<{
+          companies: {
+            edges: Array<{ node: CompanyRecord }>;
+            pageInfo: { hasNextPage: boolean; endCursor: string | null };
+          };
+        }> = await this.graphqlRequest(query, { after });
+        if (result.errors?.length) throw new Error(result.errors[0].message);
+        const data = result.data!.companies;
+        all.push(...data.edges.map((edge) => edge.node));
+        if (!data.pageInfo.hasNextPage) break;
+        after = data.pageInfo.endCursor;
       }
-    );
+      console.log('[Twenty] Loaded companies for matching:', all.length);
+      return all;
+    })();
 
-    if (result.errors?.length) {
-      throw new Error(result.errors[0].message);
-    }
-
-    const people = result.data?.people.edges || [];
-    const exactMatch = people.find(
-      (p) =>
-        p.node.name.firstName.trim().toLowerCase() === firstName.trim().toLowerCase() &&
-        p.node.name.lastName.trim().toLowerCase() === lastName.trim().toLowerCase()
-    );
-
-    return exactMatch?.node || null;
+    companies.catch(() => {
+      this.companiesCache = null;
+    });
+    this.companiesCache = { loadedAt: Date.now(), companies };
+    return companies;
   }
 
-  async findOrCreateCompany(
-    companyName: string
-  ): Promise<{ id: string; name: string; created: boolean }> {
-    // First, try to find existing company by name
-    const existingCompany = await this.findCompanyByName(companyName);
+  private forgetCompanies() {
+    this.companiesCache = null;
+  }
 
-    if (existingCompany) {
-      console.log('Found existing company:', existingCompany.name);
-      return { id: existingCompany.id, name: existingCompany.name, created: false };
+  // Best existing company for what LinkedIn shows: same LinkedIn page, then
+  // same website, then the same name, acronym or "aka"
+  async matchCompany(hint: {
+    name?: string;
+    linkedinUrl?: string;
+    website?: string;
+  }): Promise<{ company: CompanyRecord; matchedBy: string } | null> {
+    const companies = await this.loadCompanies();
+
+    const slug = getLinkedInSlug(hint.linkedinUrl);
+    if (slug) {
+      const company = companies.find((c) => getLinkedInSlug(c.linkedinLink?.primaryLinkUrl) === slug);
+      if (company) return { company, matchedBy: 'linkedin' };
     }
 
-    // Create new company if not found
-    console.log('Creating new company:', companyName);
+    const host = getHost(hint.website);
+    if (host) {
+      const company = companies.find(
+        (c) => getHost(c.domainName?.primaryLinkUrl) === host || getHost(c.website) === host
+      );
+      if (company) return { company, matchedBy: 'website' };
+    }
+
+    if (hint.name) {
+      const [fullKey, ...otherKeys] = companyNameKeys(hint.name);
+      if (!fullKey) return null;
+
+      // Exact name first, then any name the company is known by. Records
+      // already tied to another LinkedIn page are skipped.
+      const available = companies.filter((c) => {
+        const theirSlug = getLinkedInSlug(c.linkedinLink?.primaryLinkUrl);
+        return !slug || !theirSlug || theirSlug === slug;
+      });
+      const byName = available.find((c) => companyNameKeys(c.name)[0] === fullKey);
+      if (byName) return { company: byName, matchedBy: 'name' };
+
+      const wanted = new Set([fullKey, ...otherKeys]);
+      const byAlias = available.filter((c) =>
+        companyNameKeys(c.name, c.aka).some((key) => wanted.has(key))
+      );
+      // An acronym shared by several companies says nothing
+      if (byAlias.length === 1) return { company: byAlias[0], matchedBy: 'name' };
+      if (byAlias.length > 1) {
+        console.log('[Twenty] Several companies match', hint.name, byAlias.map((c) => c.name));
+      }
+    }
+
+    return null;
+  }
+
+  // The person's company: an existing one when it can be matched; a new one
+  // only when the profile links to the company's LinkedIn page, so a stray
+  // word from the page (a mutual connection, pronouns) never becomes a company
+  private async resolveCompany(
+    data: LinkedInProfileData
+  ): Promise<{ id: string; name: string; created: boolean } | null> {
+    if (!data.currentCompany && !data.currentCompanyLinkedInUrl) return null;
+
+    const match = await this.matchCompany({
+      name: data.currentCompany,
+      linkedinUrl: data.currentCompanyLinkedInUrl,
+    });
+
+    if (match) {
+      const { company } = match;
+      // Remember the company's LinkedIn page for next time
+      if (data.currentCompanyLinkedInUrl && !company.linkedinLink?.primaryLinkUrl) {
+        await this.updateFields('company', company.id, [
+          this.linkedInValue(data.currentCompanyLinkedInUrl),
+        ]).catch((error) => console.warn('[Twenty] Could not add company LinkedIn:', error));
+        this.forgetCompanies();
+      }
+      console.log('[Twenty] Company matched by', match.matchedBy, ':', company.name);
+      return { id: company.id, name: company.name, created: false };
+    }
+
+    if (!data.currentCompany || !data.currentCompanyLinkedInUrl) {
+      console.log('[Twenty] No company match, not creating one from:', data.currentCompany);
+      return null;
+    }
+
+    console.log('[Twenty] Creating company:', data.currentCompany);
     const { id } = await this.createRecord('company', [
-      { field: 'name', label: 'Name', value: companyName },
+      { field: 'name', label: 'Name', value: data.currentCompany },
+      this.linkedInValue(data.currentCompanyLinkedInUrl),
     ]);
-    return { id, name: companyName, created: true };
+    this.forgetCompanies();
+    return { id, name: data.currentCompany, created: true };
   }
+
+  private linkedInValue(url: string): FieldValue {
+    return {
+      field: 'linkedinLink',
+      label: 'LinkedIn',
+      value: { primaryLinkUrl: url, primaryLinkLabel: 'LinkedIn' },
+      noteValue: url,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Duplicate check: the record this page belongs to, and what an update would add
+
+  async checkDuplicate(
+    pageType: RecordKind,
+    linkedinUrl: string,
+    scraped?: LinkedInProfileData | LinkedInCompanyData | null
+  ): Promise<DuplicateCheckResult> {
+    if (pageType === 'person') {
+      const data = scraped?.type === 'person' ? scraped : undefined;
+      let record = await this.findPersonByLinkedInUrl(linkedinUrl);
+      let matchedBy = 'linkedin';
+      if (!record && data) {
+        record = await this.findPersonByName(data.firstName, data.lastName, linkedinUrl);
+        matchedBy = 'name';
+      }
+      if (!record) return { exists: false };
+
+      return {
+        exists: true,
+        record: { id: record.id, type: 'person' },
+        matchedBy,
+        missing: data ? await this.missingPersonFields(record, data) : [],
+      };
+    }
+
+    const data = scraped?.type === 'company' ? scraped : undefined;
+    const match = await this.matchCompany({
+      linkedinUrl,
+      name: data?.name,
+      website: data?.website,
+    });
+    if (!match) return { exists: false };
+
+    return {
+      exists: true,
+      record: { id: match.company.id, type: 'company' },
+      matchedBy: match.matchedBy,
+      missing: data ? await this.missingCompanyFields(match.company, data) : [],
+    };
+  }
+
+  // Labels of the empty fields LinkedIn can fill, for the "Update" button
+  private async missingPersonFields(record: PersonRecord, data: LinkedInProfileData): Promise<string[]> {
+    const fields = await this.getInputFields(RECORD_TYPES.person.updateInput);
+    const has = (field: string) => !fields || fields.has(field);
+    const missing: string[] = [];
+
+    if (has('linkedinLink') && !record.linkedinLink?.primaryLinkUrl) missing.push('LinkedIn');
+    if (has('companyId') && !record.companyId && (data.currentCompany || data.currentCompanyLinkedInUrl)) {
+      // Only offered when the company can be found or safely created
+      const canResolve =
+        !!data.currentCompanyLinkedInUrl ||
+        !!(await this.matchCompany({ name: data.currentCompany }).catch(() => null));
+      if (canResolve) missing.push('Company');
+    }
+    if (has('jobTitle') && !record.jobTitle && data.headline) missing.push('Job title');
+    const hasPhoto = !!record.avatarUrl || !!record.avatarFile?.length;
+    if (has('avatarFile') && !hasPhoto && data.profileImageUrl) missing.push('Photo');
+
+    return missing;
+  }
+
+  private async missingCompanyFields(record: CompanyRecord, data: LinkedInCompanyData): Promise<string[]> {
+    const fields = await this.getInputFields(RECORD_TYPES.company.updateInput);
+    const has = (field: string) => !fields || fields.has(field);
+    const missing: string[] = [];
+
+    if (has('linkedinLink') && !record.linkedinLink?.primaryLinkUrl) missing.push('LinkedIn');
+    const hasWebsite = !!record.domainName?.primaryLinkUrl || !!record.website;
+    if (has('domainName') && !hasWebsite && data.website) missing.push('Website');
+
+    return missing;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Create and update
 
   // Person values, mapped to the standard fields of a default Twenty workspace
   private async buildPersonValues(
     data: LinkedInProfileData,
-    typeName: string
+    typeName: string,
+    options: { company: boolean; photo: boolean } = { company: true, photo: true }
   ): Promise<FieldValue[]> {
-    // If finding or creating the company fails, its name goes to the note
+    // If the company cannot be found or created, its name goes to the note
     let companyId: string | undefined;
-    if (data.currentCompany) {
+    if (options.company && (data.currentCompany || data.currentCompanyLinkedInUrl)) {
       try {
-        const company = await this.findOrCreateCompany(data.currentCompany);
-        companyId = company.id;
-        console.log(`[Twenty] Company ${company.created ? 'created' : 'found'}:`, company.name);
+        const company = await this.resolveCompany(data);
+        companyId = company?.id;
       } catch (error) {
         console.error('[Twenty] Error finding/creating company:', error);
       }
@@ -657,7 +832,7 @@ export class TwentyApiClient {
 
     // Only upload the photo when the workspace can store it
     let avatarFile: Array<{ fileId: string; label: string }> | undefined;
-    if (data.profileImageUrl && (await this.hasInputField(typeName, 'avatarFile'))) {
+    if (options.photo && data.profileImageUrl && (await this.hasInputField(typeName, 'avatarFile'))) {
       avatarFile =
         (await this.uploadProfileImage(
           data.profileImageUrl,
@@ -672,12 +847,7 @@ export class TwentyApiClient {
         value: { firstName: data.firstName, lastName: data.lastName },
         noteValue: `${data.firstName} ${data.lastName}`.trim(),
       },
-      {
-        field: 'linkedinLink',
-        label: 'LinkedIn',
-        value: { primaryLinkUrl: data.linkedinUrl, primaryLinkLabel: 'LinkedIn' },
-        noteValue: data.linkedinUrl,
-      },
+      this.linkedInValue(data.linkedinUrl),
       { field: 'jobTitle', label: 'Job title', value: data.headline },
       { field: 'city', label: 'Location', value: data.location },
       { field: 'avatarFile', label: 'Photo', value: avatarFile, noteValue: null },
@@ -691,16 +861,11 @@ export class TwentyApiClient {
   private buildCompanyValues(data: LinkedInCompanyData): FieldValue[] {
     return [
       { field: 'name', label: 'Name', value: data.name },
-      {
-        field: 'linkedinLink',
-        label: 'LinkedIn',
-        value: { primaryLinkUrl: data.linkedinUrl, primaryLinkLabel: 'LinkedIn' },
-        noteValue: data.linkedinUrl,
-      },
+      this.linkedInValue(data.linkedinUrl),
       {
         field: 'domainName',
         label: 'Website',
-        value: data.website ? { primaryLinkUrl: data.website, primaryLinkLabel: 'Website' } : undefined,
+        value: data.website ? { primaryLinkUrl: data.website, primaryLinkLabel: '' } : undefined,
         noteValue: data.website,
       },
       {
@@ -723,8 +888,64 @@ export class TwentyApiClient {
 
   async createCompany(data: LinkedInCompanyData): Promise<{ id: string }> {
     const { id, noteLines } = await this.createRecord('company', this.buildCompanyValues(data));
+    this.forgetCompanies();
     await this.addNote('company', id, noteLines);
     return { id };
+  }
+
+  // Write only the given values, skipping fields the workspace lacks
+  private async updateFields(kind: RecordKind, id: string, values: FieldValue[]): Promise<string[]> {
+    const type = RECORD_TYPES[kind];
+    const { input } = await this.splitValues(type.updateInput, values);
+    if (!Object.keys(input).length) return [];
+
+    const result = await this.graphqlRequest<Record<string, { id: string }>>(type.updateMutation, {
+      id,
+      input,
+    });
+    if (result.errors?.length) throw new Error(result.errors[0].message);
+    return Object.keys(input);
+  }
+
+  // Fill the record's empty fields from LinkedIn. Fields that already hold a
+  // value (a job title typed by hand, another company) are left alone.
+  // Returns the labels of what was added.
+  async updateRecordWithLinkedInData(
+    id: string,
+    type: RecordKind,
+    data: LinkedInProfileData | LinkedInCompanyData
+  ): Promise<string[]> {
+    if (type !== data.type) return [];
+
+    if (data.type === 'person') {
+      const [record] = await this.queryPeople({ id: { eq: id } }, 1);
+      if (!record) throw new Error('Record not found in Twenty');
+      const missing = await this.missingPersonFields(record, data);
+      if (!missing.length) return [];
+
+      const values = await this.buildPersonValues(data, RECORD_TYPES.person.updateInput, {
+        company: missing.includes('Company'),
+        photo: missing.includes('Photo'),
+      });
+      const wanted = new Set(missing.map((label) => PERSON_FIELD_BY_LABEL[label]));
+      const written = await this.updateFields(
+        'person',
+        id,
+        values.filter((value) => value.field && wanted.has(value.field))
+      );
+      return missing.filter((label) => written.includes(PERSON_FIELD_BY_LABEL[label]));
+    }
+
+    const match = (await this.loadCompanies()).find((c) => c.id === id);
+    const missing = match ? await this.missingCompanyFields(match, data) : ['LinkedIn', 'Website'];
+    const wanted = new Set(missing.map((label) => COMPANY_FIELD_BY_LABEL[label]));
+    const written = await this.updateFields(
+      'company',
+      id,
+      this.buildCompanyValues(data).filter((value) => value.field && wanted.has(value.field))
+    );
+    this.forgetCompanies();
+    return missing.filter((label) => written.includes(COMPANY_FIELD_BY_LABEL[label]));
   }
 
   async testConnection(): Promise<boolean> {
@@ -784,40 +1005,6 @@ export class TwentyApiClient {
         type: 'company' as const,
       }));
     }
-  }
-
-  // Update existing record with LinkedIn data; values the workspace has no
-  // field for go to a note, as on create
-  async updateRecordWithLinkedInData(
-    id: string,
-    type: 'person' | 'company',
-    data: LinkedInProfileData | LinkedInCompanyData
-  ): Promise<void> {
-    if (type !== data.type) return;
-
-    const recordType = RECORD_TYPES[type];
-    const values =
-      data.type === 'person'
-        ? await this.buildPersonValues(data, recordType.updateInput)
-        : this.buildCompanyValues(data);
-    const { input, noteLines } = await this.splitValues(recordType.updateInput, values);
-
-    const result = await this.graphqlRequest<Record<string, { id: string }>>(
-      recordType.updateMutation,
-      { id, input }
-    );
-
-    if (result.errors?.length) {
-      throw new Error(result.errors[0].message);
-    }
-
-    await this.addNote(type, id, noteLines);
-  }
-
-  private normalizeLinkedInUrl(url: string): string {
-    // Extract the profile/company identifier from various LinkedIn URL formats
-    const match = url.match(/linkedin\.com\/(in|company)\/([^/?]+)/);
-    return match ? match[2] : url;
   }
 
   // ilike treats % and _ as wildcards; escape them for an exact match

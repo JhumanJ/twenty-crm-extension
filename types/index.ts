@@ -6,6 +6,8 @@ export type LinkedInProfileData = {
   lastName: string;
   headline?: string;
   currentCompany?: string;
+  // Company page of the current employer, when the profile links to it
+  currentCompanyLinkedInUrl?: string;
   profileImageUrl?: string;
   location?: string;
 };
@@ -69,6 +71,8 @@ export type CaptureState = {
     id: string;
     type: 'person' | 'company';
   };
+  // What an update would add to the existing record (e.g. "LinkedIn", "Company")
+  missing?: string[];
   error?: string;
   data?: LinkedInData;
 };
@@ -85,6 +89,14 @@ export type MessageType =
   | 'TEST_CONNECTION'
   | 'GET_RECENT_CAPTURES'
   | 'SCRAPE_PAGE';
+
+// Result of CHECK_DUPLICATE
+export type DuplicateCheckResult = {
+  exists: boolean;
+  record?: { id: string; type: 'person' | 'company' };
+  matchedBy?: string;
+  missing?: string[];
+};
 
 export type ExtensionMessage = {
   type: MessageType;

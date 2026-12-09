@@ -2,6 +2,30 @@
 
 All notable changes to Twenty CRM LinkedIn Capture Extension.
 
+## [1.2.0] - 2026-12-09
+
+### ✨ Features
+
+- **Firefox support** - `npm run build:firefox` / `npm run zip:firefox` build a Firefox add-on (Manifest V2, Firefox 115+), and releases now include a Firefox zip next to the Chrome one
+- **Update existing records** - When a profile or company already exists in Twenty with empty fields LinkedIn can fill, the button reads "Update in Twenty" and fills them: LinkedIn URL, company, job title and photo for people; LinkedIn URL and website for companies. Values already in Twenty are never overwritten
+- **Better company matching** - A contact's company is matched against all companies by LinkedIn page, then website, then exact name, then any acronym in parentheses or the `aka` field. An acronym shared by several companies is not used. The company's LinkedIn URL is saved on the match so the next capture finds it directly
+
+### 🐛 Bug Fixes
+
+- Pronouns ("She/Her"), connection degree and follower counts were saved as the job title
+- A mutual connection's name was taken as the current company, creating junk companies; the company now comes from a link to its LinkedIn page
+- New companies are only created when the profile links to the company's LinkedIn page; otherwise the name goes to the "From LinkedIn" note
+- People with credentials or middle names ("Derek Toups, AICP", "Austin Jude Stanion") were not found by name, and new records kept the credentials in the last name
+- A same-name record linked to a different LinkedIn profile was treated as the same person
+- LinkedIn URL lookups matched any profile whose slug contained the one searched for (`john-smith` matched `john-smith-123`), and missed URLs stored with accents encoded differently
+- Company lookups selected only fields of a default workspace; they now also read custom `aka` and `website` fields when the workspace has them
+
+### 🔧 Technical
+
+- Firefox manifest sets `browser_specific_settings.gecko` (add-on ID, minimum version, `data_collection_permissions`); the Chrome manifest is unchanged
+- New `utils/matching.ts` with the name and URL normalization shared by the scraper and the API client
+- Companies are loaded once (cached 5 minutes) and matched locally instead of one `ilike` query per name
+
 ## [1.1.0] - 2026-11-06
 
 ### ✨ Features

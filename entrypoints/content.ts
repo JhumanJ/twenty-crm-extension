@@ -1,5 +1,5 @@
 import { scrapeCurrentPage, getLinkedInPageType } from '../utils/linkedin-scraper';
-import type { CaptureState, ExtensionResponse } from '../types';
+import type { CaptureState, DuplicateCheckResult, ExtensionResponse } from '../types';
 
 // Content script CSS. The inline button itself has none: it is a copy of
 // LinkedIn's own "More" button and keeps LinkedIn's classes.
@@ -110,7 +110,7 @@ export default defineContentScript({
             pageType,
             scrapedData,
           },
-        }) as ExtensionResponse<{ exists: boolean; record?: { id: string; type: string }; matchedBy?: string }>;
+        }) as ExtensionResponse<DuplicateCheckResult>;
 
         console.log('Check duplicate response:', response);
 
@@ -124,13 +124,15 @@ export default defineContentScript({
         }
 
         if (response.data?.exists && response.data.record) {
-          console.log('Found existing record, matched by:', response.data.matchedBy);
+          console.log(
+            'Found existing record, matched by:', response.data.matchedBy,
+            'missing:', response.data.missing
+          );
           setState({
             status: 'exists',
-            existingRecord: {
-              id: response.data.record.id,
-              type: response.data.record.type as 'person' | 'company',
-            },
+            existingRecord: response.data.record,
+            missing: response.data.missing || [],
+            data: scrapedData || undefined,
           });
         } else {
           console.log('No duplicate found, ready to add');
@@ -192,6 +194,41 @@ export default defineContentScript({
       }
     }
 
+    // Fill the existing record's empty fields (LinkedIn, company, job title, photo)
+    async function handleUpdate() {
+      if (state.status !== 'exists' || !state.existingRecord) return;
+
+      const data = scrapeCurrentPage() || state.data;
+      if (!data) {
+        showToast('Could not extract profile data');
+        return;
+      }
+
+      const { existingRecord } = state;
+      setState({ status: 'saving' });
+
+      try {
+        const response = await browser.runtime.sendMessage({
+          type: 'UPDATE_RECORD',
+          payload: { id: existingRecord.id, type: existingRecord.type, data },
+        }) as ExtensionResponse<{ id: string; added: string[] }>;
+
+        if (!response.success) {
+          setState({ status: 'exists' });
+          showToast(response.error || 'Failed to update');
+          return;
+        }
+
+        const added = response.data?.added || [];
+        setState({ status: 'exists', missing: [] });
+        showToast(added.length ? `Added to Twenty: ${added.join(', ')}` : 'Already up to date');
+      } catch (error) {
+        console.error('Error updating record:', error);
+        setState({ status: 'exists' });
+        showToast('Failed to update');
+      }
+    }
+
     // Open record in Twenty
     async function openInTwenty() {
       if (!state.existingRecord) return;
@@ -234,7 +271,7 @@ export default defineContentScript({
       switch (state.status) {
         case 'loading': return 'Checking...';
         case 'ready': return 'Add to Twenty';
-        case 'exists': return 'Open in Twenty';
+        case 'exists': return state.missing?.length ? 'Update in Twenty' : 'Open in Twenty';
         case 'saving': return 'Saving...';
         case 'saved': return 'Saved!';
         case 'error': return state.error || 'Error';
@@ -248,6 +285,8 @@ export default defineContentScript({
       console.log('Button clicked, current state:', state.status);
       if (state.status === 'ready') {
         handleCapture();
+      } else if (state.status === 'exists' && state.missing?.length) {
+        handleUpdate();
       } else if (state.status === 'exists' || state.status === 'saved') {
         openInTwenty();
       } else if (state.status === 'error' || state.status === 'idle') {
@@ -279,7 +318,10 @@ export default defineContentScript({
       }
 
       inlineLabel.textContent = getButtonText();
-      inlineBtn.title = getButtonText();
+      inlineBtn.title =
+        state.status === 'exists' && state.missing?.length
+          ? `Add to the Twenty record: ${state.missing.join(', ')}`
+          : getButtonText();
       placeInlineButton();
     }
 
@@ -409,7 +451,7 @@ export default defineContentScript({
         console.log('URL changed to:', lastUrl);
         const pageType = getLinkedInPageType(lastUrl);
         if (pageType) {
-          state = { status: 'idle', data: undefined, existingRecord: undefined, error: undefined };
+          state = { status: 'idle', data: undefined, existingRecord: undefined, missing: undefined, error: undefined };
           // Rebuild the inline button from the new page's own "More" button
           inlineBtn?.remove();
           inlineBtn = null;

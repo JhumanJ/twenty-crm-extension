@@ -32,17 +32,25 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Create ZIP with WXT
-        run: npm run zip
+      - name: Create ZIPs with WXT (Chrome and Firefox)
+        run: npm run zip:all
 
       - name: List output files
         run: ls -la .output/
 
-      - name: Upload build artifact
+      - name: Upload Chrome build artifact
         uses: actions/upload-artifact@v4
         with:
           name: twenty-crm-extension-chrome
           path: .output/*-chrome.zip
+
+      - name: Upload Firefox build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: twenty-crm-extension-firefox
+          path: |
+            .output/*-firefox.zip
+            .output/*-sources.zip
 
       - name: Create Release
         if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.version != ''
@@ -53,14 +61,25 @@ jobs:
           body: |
             ## 📥 Download & Install
 
-            1. Download the `.zip` file below
+            ### Chrome
+
+            1. Download the `*-chrome.zip` file below
             2. **Unzip** the file - creates a folder with `manifest.json` inside
             3. Open Chrome → `chrome://extensions`
             4. Enable **Developer mode** (top right)
             5. Click **Load unpacked** → select the folder containing `manifest.json`
-            6. Click the extension icon and enter your Twenty CRM URL
+            6. Click the extension icon and enter your Twenty CRM URL and API key
 
             > ⚠️ Make sure you select the folder that has `manifest.json` directly inside, not a parent folder.
+
+            ### Firefox
+
+            1. Download the `*-firefox.zip` file below (no need to unzip)
+            2. Open Firefox → `about:debugging#/runtime/this-firefox`
+            3. Click **Load Temporary Add-on** → select the zip
+            4. Click the extension icon and enter your Twenty CRM URL and API key
+
+            > Temporary add-ons are removed when Firefox restarts. To keep it installed, sign the zip on addons.mozilla.org (see the README).
 
             ## ✨ Features
 
@@ -72,6 +91,8 @@ jobs:
             - Multi-language support (EN, FR, DE, ES)
 
             See [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/main/CHANGELOG.md) for full details.
-          files: .output/*-chrome.zip
+          files: |
+            .output/*-chrome.zip
+            .output/*-firefox.zip
           draft: false
           prerelease: false
